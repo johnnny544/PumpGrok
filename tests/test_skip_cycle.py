@@ -229,12 +229,13 @@ def test_second_run_recreates_the_replay_ledger(
     _replay_ledger_contract(_ledger(tmp_path))
 
 
-def test_run_without_replay_exits_5_and_creates_no_ledger(
+def test_run_without_replay_is_gated_and_creates_no_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Bare paper run is the live-data desk. Missing grants refuse it before any file."""
     monkeypatch.chdir(tmp_path)
-    assert main(["run", "--mode", "paper"]) == 5
-    assert main(["run", "--mode", "paper", "--once"]) == 5
+    assert main(["run", "--mode", "paper"]) == 1
+    assert main(["run", "--mode", "paper", "--once"]) == 1
     assert not (tmp_path / "var").exists()
 
 

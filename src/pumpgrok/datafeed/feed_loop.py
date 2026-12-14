@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import tempfile
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -38,14 +40,19 @@ from pumpgrok.datafeed.resync import RollingWindowLimiter
 from pumpgrok.datafeed.transport import Arrival, RecordingJsonRpc, read_arrivals
 from pumpgrok.datafeed.watchset import WatchSet
 from pumpgrok.engine.exits import EXIT_REASONS
-from pumpgrok.events.constants import BACKOFF_FACTOR, BACKOFF_INITIAL_S, BACKOFF_MAX_S
+from pumpgrok.events.constants import (
+    BACKOFF_FACTOR,
+    BACKOFF_INITIAL_S,
+    BACKOFF_MAX_S,
+    STALE_AFTER_S,
+)
 from pumpgrok.events.models import Event, EventKind
 from pumpgrok.events.sources import SourceSupervisor
 from pumpgrok.execution.curve_math import spot_price_scaled
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot
 from pumpgrok.ledger.autonomy import read_autonomy
 from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
-from pumpgrok.ledger.store import LedgerStore
+from pumpgrok.ledger.store import LedgerInconsistent, LedgerStore
 from pumpgrok.replay.clock import Clock, format_ts_utc, parse_ts_utc
 from pumpgrok.replay.live_recorder import (
     CONFIG_STREAM,
@@ -56,16 +63,24 @@ from pumpgrok.replay.live_recorder import (
 from pumpgrok.replay.rng import make_rng
 from pumpgrok.replay.sources import FixtureCurveSource
 from pumpgrok.risk.engine.constants import BUY_SEAT, SELL_SEAT
+from pumpgrok.risk.killswitch import env_engaged
 from pumpgrok.risk.limits import EngineLimits
 from pumpgrok.strategies.base import Intent
 from pumpgrok.strategies.tape import Tick
 from pumpgrok.supervisor.exit_rules import ExitRules
+from pumpgrok.supervisor.health import (
+    HEALTH_FILE_INTERVAL_S,
+    HealthServer,
+    build_status,
+    write_health_json,
+)
 from pumpgrok.supervisor.live_paper import (
     LivePaperDesk,
     LivePaperRoot,
     build_live_paper,
     build_live_paper_root,
 )
+from pumpgrok.supervisor.recovery import RecoveryError, recover
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +109,250 @@ def _serve_strategy_params(budget: RiskBudget) -> dict[str, dict[str, Any]]:
 
 
 _SERVE_CORRELATION_ID = "live-serve"
+
+
+@dataclass
+class _ServeWatch:
+    """Mutable serve-loop facts the pump, the trader and the health body share."""
+
+    stop: asyncio.Event
+    stale: bool = False
+    kill: bool = False
+    stale_noted: bool = False
+    kill_noted: bool = False
+    last_frame_mono: float | None = None
+    started_mono: float = 0.0
+    data_age_s: float = 0.0
+    open_positions: int = 0
+    ledger_seq: int = 0
+    last_health_mono: float = 0.0
+    last_health_write: float = 0.0
+    ready: bool = False
+
+
+def _kill_engaged(path: Path | None) -> bool:
+    """True when the operator latch file exists or ``PUMPGROK_KILLSWITCH`` is set.
+
+    ``None`` means this serve was not asked to watch the desk latch (the
+    historical record/serve callers). The env is read live so a file written
+    by ``pumpgrok killswitch set`` stops the process on the next idle poll.
+    """
+    if path is None:
+        return False
+    if env_engaged(os.environ.get("PUMPGROK_KILLSWITCH")):
+        return True
+    return path.is_file()
+
+
+def _health_body(watch: _ServeWatch, *, autonomy: str, stopped: bool) -> dict[str, Any]:
+    """One /healthz body for the continuous paper desk. ``ledger_source`` is paper."""
+    elapsed = max(0.0, watch.last_health_mono - watch.started_mono)
+    body = build_status(
+        mode="paper",
+        autonomy_level=autonomy,
+        ledger_status="CONSISTENT",
+        ledger_source="paper",
+        kill_switch=watch.kill,
+        seats={"desk": {"stale": watch.stale, "cycle": "live-paper"}},
+        uptime_s=elapsed,
+        open_positions=watch.open_positions,
+        halted=watch.kill,
+        data_age_s=watch.data_age_s,
+        ledger_seq=watch.ledger_seq,
+    )
+    if stopped:
+        body["status"] = "stopped"
+    return body
+
+
+def _serve_exposition(watch: _ServeWatch) -> bytes:
+    """A small Prometheus text body: data age and the kill-switch gauge."""
+    age = f"{watch.data_age_s:.3f}"
+    kill = "1" if watch.kill else "0"
+    text = (
+        "# TYPE pumpgrok_data_age_seconds gauge\n"
+        f'pumpgrok_data_age_seconds{{source="live-paper"}} {age}\n'
+        "# TYPE pumpgrok_kill_switch gauge\n"
+        f"pumpgrok_kill_switch {kill}\n"
+    )
+    return text.encode("utf-8")
+
+
+def _write_serve_health(path: Path, watch: _ServeWatch, *, autonomy: str, stopped: bool) -> None:
+    """Rewrite the health file. A failed write is logged and does not stop the desk."""
+    try:
+        write_health_json(str(path), _health_body(watch, autonomy=autonomy, stopped=stopped))
+    except OSError as exc:
+        log.warning("health.json write failed: %s", type(exc).__name__)
+
+
+def _note_recovery(
+    store: LedgerStore,
+    clock: Clock,
+    watch: _ServeWatch,
+    *,
+    max_hold_s: float,
+    health_file: Path,
+    autonomy: str,
+    killswitch_path: Path | None,
+) -> bool:
+    """Journal open positions from the ledger. Return True if the kill switch stops startup."""
+    try:
+        restored = recover(store, clock, max_hold_s=max_hold_s)
+    except RecoveryError as exc:
+        raise LedgerInconsistent(str(exc)) from exc
+    mints = " ".join(sorted(restored.open_positions))
+    text = f"restart recovery: {len(restored.open_positions)} open positions"
+    if mints:
+        text = f"{text} {mints}"
+    _append_serve_note(store, clock, "serve-recovery", text)
+    watch.open_positions = len(restored.open_positions)
+    watch.ledger_seq = store.count()
+    watch.ready = True
+    watch.last_health_mono = clock.monotonic()
+    watch.last_health_write = watch.last_health_mono
+    _write_serve_health(health_file, watch, autonomy=autonomy, stopped=False)
+    if not _kill_engaged(killswitch_path):
+        return False
+    watch.kill = True
+    watch.kill_noted = True
+    _append_serve_note(store, clock, "serve-kill", "kill switch engaged; continuous paper stopped")
+    return True
+
+
+def _watch_hooks(
+    store: LedgerStore,
+    clock: Clock,
+    watch: _ServeWatch,
+    *,
+    health_file: Path,
+    autonomy: str,
+    killswitch_path: Path | None,
+    stale_after_s: float,
+) -> tuple[Callable[[], None], Callable[[], None]]:
+    """Frame and idle hooks: clear or raise DataStale, and stop on the kill switch."""
+
+    def on_frame() -> None:
+        watch.last_frame_mono = clock.monotonic()
+        watch.data_age_s = 0.0
+        if not watch.stale:
+            return
+        watch.stale = False
+        watch.stale_noted = False
+        _append_serve_note(store, clock, "serve-live", "data live again after DataStale")
+
+    def on_idle() -> None:
+        now = clock.monotonic()
+        watch.last_health_mono = now
+        if watch.last_frame_mono is not None:
+            watch.data_age_s = max(0.0, now - watch.last_frame_mono)
+            _note_stale(store, clock, watch, stale_after_s)
+        if _kill_engaged(killswitch_path) and not watch.kill_noted:
+            watch.kill = True
+            watch.kill_noted = True
+            _append_serve_note(
+                store, clock, "serve-kill", "kill switch engaged; continuous paper stopped"
+            )
+            watch.stop.set()
+        if now - watch.last_health_write >= HEALTH_FILE_INTERVAL_S:
+            watch.last_health_write = now
+            watch.ledger_seq = store.count()
+            _write_serve_health(health_file, watch, autonomy=autonomy, stopped=False)
+
+    return on_frame, on_idle
+
+
+def _note_stale(store: LedgerStore, clock: Clock, watch: _ServeWatch, stale_after_s: float) -> None:
+    if watch.data_age_s <= stale_after_s or watch.stale_noted:
+        return
+    watch.stale = True
+    watch.stale_noted = True
+    _append_serve_note(
+        store, clock, "serve-stale", f"DataStale: no live frame for {watch.data_age_s:.0f}s"
+    )
+
+
+def _health_server(clock: Clock, watch: _ServeWatch, autonomy: str) -> HealthServer:
+    return HealthServer(
+        clock,
+        lambda: _health_body(watch, autonomy=autonomy, stopped=False),
+        lambda: watch.ready,
+        get_metrics=lambda: _serve_exposition(watch),
+    )
+
+
+def _serve_exit_rules(
+    root: LivePaperRoot, clock: Clock, limits: EngineLimits, exit_settings: ExitsSettings
+) -> ExitRules:
+    """Exit rules over the live paper adapter. Sells are placed as the exit seat."""
+    exit_ids = IdFactory(clock, make_rng())
+
+    async def _place_serve_sell(mint: str, ticket: str, units: int, rule: str) -> dict[str, Any]:
+        request = OrderRequest(
+            ticket_id=ticket,
+            mint=mint,
+            side=Side.SELL,
+            decision_id=exit_ids.ulid(),
+            token_units=units,
+            max_slippage_bps=limits.max_slippage_bps,
+            approval_id=f"apr-{exit_ids.ulid()}",
+            exit_reason=cast(ExitRuleReason, rule) if rule in EXIT_REASONS else None,
+            correlation_id=_SERVE_CORRELATION_ID,
+        )
+        try:
+            with bind_calling_seat(SELL_SEAT):
+                fill = await root.adapter.place(request)
+        except OrderUnknownError as exc:
+            return {"status": "unknown", "reason": str(exc)}
+        except OrderRejectedError as exc:
+            return {"status": "rejected", "reason": str(exc)}
+        return {"status": str(fill.status), "reason": fill.reason or ""}
+
+    async def _close_serve_graduated(mint: str, last_s: int, last_t: int) -> dict[str, Any] | None:
+        with bind_calling_seat(SELL_SEAT):
+            return await root.adapter.close_on_graduation(
+                mint, last_s=last_s, last_t=last_t, source="paper"
+            )
+
+    return ExitRules(
+        store=root.store,
+        curves=cast(FixtureCurveSource, _LiveCurveSource(root.prices)),
+        exits=exit_settings,
+        clock=clock,
+        place_sell=_place_serve_sell,
+        graduate=_close_serve_graduated,
+    )
+
+
+def _default_sessions(
+    clock: Clock, headers: dict[str, str] | None
+) -> Callable[[str], feed_transport.WebsocketSession]:
+    def _session(url: str) -> feed_transport.WebsocketSession:
+        return feed_transport.WebsocketSession(url, clock=clock, additional_headers=headers)
+
+    return _session
+
+
+def _ceiling_task(clock: Clock, seconds: float, stop: asyncio.Event) -> asyncio.Task[None]:
+    async def _hit() -> None:
+        await clock.sleep(seconds)
+        stop.set()
+
+    return asyncio.create_task(_hit())
+
+
+def _halt_pump(
+    stop: asyncio.Event | None,
+    on_idle: Callable[[], None] | None,
+    deadline: float,
+    clock: PinnedClock,
+) -> bool:
+    """Run the idle hook, then report whether the pump should leave its loop."""
+    if on_idle is not None:
+        on_idle()
+    if stop is not None and stop.is_set():
+        return True
+    return deadline - clock.monotonic() <= 0
 
 
 def _operator_autonomy(
@@ -270,6 +529,7 @@ def _make_trader_handler(
     root_box: dict[str, LivePaperRoot],
     exit_box: dict[str, Any],
     order_box: dict[str, Any] | None = None,
+    watch: _ServeWatch | None = None,
 ) -> Callable[[Event], Awaitable[None]]:
     """Build the serve's bus handler: curve ticks drive the trading desk.
 
@@ -343,11 +603,32 @@ def _make_trader_handler(
                 f"strategy drive failed for {mint}: {exc}",
             )
             return
-        await _route_intents(desk, intents)
+        await _route_or_hold(desk, intents, watch)
         if root is not None:
             await _run_exit_cycle(desk, root, exit_box, tick.ts)
 
     return _trade_on_tick
+
+
+async def _route_or_hold(
+    desk: LivePaperDesk, intents: list[Intent], watch: _ServeWatch | None
+) -> None:
+    """Route intents, or journal buy refusals while data is stale or the kill switch is set.
+
+    Sells still route: a kill switch stops new entries and the process, and a
+    stale feed must not open a position, but an exit that can still be priced
+    is allowed through. The pump's idle poll is what ends the process.
+    """
+    if watch is None or not (watch.kill or watch.stale):
+        await _route_intents(desk, intents)
+        return
+    reason = "kill switch" if watch.kill else "DataStale"
+    held = [intent for intent in intents if intent.side == "buy"]
+    selling = [intent for intent in intents if intent.side != "buy"]
+    for intent in held:
+        _journal_serve_refusal(desk.store, desk.clock, intent, reason)
+    if selling:
+        await _route_intents(desk, selling)
 
 
 async def _route_intents(desk: LivePaperDesk, intents: list[Intent]) -> None:
@@ -505,6 +786,9 @@ async def _pump(
     portal_socket: AsyncIterator[object],
     logs_socket: AsyncIterator[object],
     mints: frozenset[str] | None,
+    stop: asyncio.Event | None = None,
+    on_frame: Callable[[], None] | None = None,
+    on_idle: Callable[[], None] | None = None,
 ) -> None:
     """Feed each arrival to its feed, alternating between sockets, until the deadline or both end.
 
@@ -512,6 +796,10 @@ async def _pump(
     arrivals queued, the turn passes to the other socket, so a burst on one cannot run ahead
     of the other. A quiet poll never cancels a socket. A frame is recorded and pumped while the
     clock is pinned to its arrival ts, and the pin releases before the next arrival is taken.
+
+    ``stop`` ends the pump on the next idle (kill switch or SIGTERM). ``on_frame`` runs
+    when a payload arrives, before it is pumped. ``on_idle`` runs when both inboxes
+    are empty, before the short wait.
     """
     wake = asyncio.Event()
     inboxes: dict[str, asyncio.Queue[Arrival]] = {
@@ -542,9 +830,9 @@ async def _pump(
     last = LOGS_STREAM
     try:
         while open_streams:
-            remaining = deadline - clock.monotonic()
-            if remaining <= 0:
+            if _halt_pump(stop, on_idle, deadline, clock):
                 break
+            remaining = deadline - clock.monotonic()
             arrival = _take_next(inboxes, last)
             if arrival is None:
                 await _wait_for_arrival(wake, clock, min(_POLL_S, remaining))
@@ -559,6 +847,8 @@ async def _pump(
                 continue
             clock.pin(arrival.ts)
             try:
+                if on_frame is not None:
+                    on_frame()
                 recorder.record_frame({"stream": arrival.stream, "payload": payload})
                 if arrival.stream != PORTAL_STREAM:
                     await _apply(logs, logs_frames, payload)
@@ -572,6 +862,46 @@ async def _pump(
         await asyncio.gather(*readers, return_exceptions=True)
         await _aclose(portal_socket)
         await _aclose(logs_socket)
+
+
+async def _pump_feeds(
+    *,
+    once: bool,
+    deadline: float,
+    pinned: PinnedClock,
+    arrivals: Clock,
+    portal: PortalFeed,
+    logs: LogsFeed,
+    recorder: LiveRecorder,
+    portal_frames: _PushFrames,
+    logs_frames: _PushFrames,
+    portal_socket: AsyncIterator[object],
+    logs_socket: AsyncIterator[object],
+    stop: asyncio.Event,
+    on_frame: Callable[[], None],
+    on_idle: Callable[[], None],
+) -> None:
+    """Pump until the deadline, or until stop, and on a continuous serve until a signal."""
+    pump = _pump(
+        clock=pinned,
+        arrivals=arrivals,
+        deadline=deadline,
+        portal=portal,
+        logs=logs,
+        recorder=recorder,
+        portal_frames=portal_frames,
+        logs_frames=logs_frames,
+        portal_socket=portal_socket,
+        logs_socket=logs_socket,
+        mints=None,
+        stop=stop,
+        on_frame=on_frame,
+        on_idle=on_idle,
+    )
+    if once:
+        await pump
+        return
+    await _pump_until_stopped(pump)
 
 
 async def _record_session(
@@ -819,6 +1149,102 @@ async def _subscribe_with_retry(
             delay = min(delay * BACKOFF_FACTOR, BACKOFF_MAX_S)
 
 
+async def _subscribe_and_pump(
+    *,
+    root: LivePaperRoot,
+    routed: feed_transport.RoutedReadTransport,
+    clock: Clock,
+    data_dir: Path,
+    rng_seed: int,
+    once: bool,
+    pump_window_s: float | None,
+    serve_watch: _ServeWatch,
+    health_file: Path,
+    autonomy: str,
+    killswitch_path: Path | None,
+    stale_after_s: float,
+    health_host: str,
+    health_port: int,
+    max_run_s: float | None,
+    started: dict[str, Any],
+) -> None:
+    """Subscribe both feeds and pump until the window, a signal, or the kill switch."""
+    pinned = PinnedClock(clock)
+    mint_watch = WatchSet(max_watched_mints=WATCH_CAPACITY)
+    mintbook = MintBook(watch=mint_watch)
+    metadata = MetadataBook()
+    limiter = RollingWindowLimiter(pinned, limit=_RATE_LIMIT, window_s=_RATE_WINDOW_S)
+    portal_frames, logs_frames = _PushFrames(), _PushFrames()
+    with (
+        closing(
+            SourceSupervisor(
+                pinned, make_rng(rng_seed), path=data_dir / "portal-feed-cursor.sqlite"
+            )
+        ) as portal_supervisor,
+        closing(
+            SourceSupervisor(pinned, make_rng(rng_seed), path=data_dir / "logs-feed-cursor.sqlite")
+        ) as logs_supervisor,
+    ):
+        portal = PortalFeed(
+            boundary=root.boundary,
+            frames=portal_frames,
+            clock=pinned,
+            supervisor=portal_supervisor,
+            mintbook=mintbook,
+            bridge=root.bridge,
+            limiter=limiter,
+            metadata=metadata,
+        )
+        logs = LogsFeed(
+            boundary=root.boundary,
+            frames=logs_frames,
+            clock=pinned,
+            supervisor=logs_supervisor,
+            watch=mint_watch,
+            bridge=root.bridge,
+            limiter=limiter,
+            metadata=metadata,
+        )
+        window = _ONCE_PUMP_WINDOW_S if pump_window_s is None else pump_window_s
+        on_frame, on_idle = _watch_hooks(
+            root.store,
+            clock,
+            serve_watch,
+            health_file=health_file,
+            autonomy=autonomy,
+            killswitch_path=killswitch_path,
+            stale_after_s=stale_after_s,
+        )
+        if health_port > 0:
+            server = _health_server(clock, serve_watch, autonomy)
+            started["server"] = server
+            await server.start(health_host, health_port)
+        if max_run_s is not None:
+            started["ceiling"] = _ceiling_task(clock, max_run_s, serve_watch.stop)
+        await _subscribe_with_retry(
+            portal,
+            logs,
+            clock=pinned,
+            deadline=pinned.monotonic() + window if once else None,
+        )
+        await _pump_feeds(
+            once=once,
+            deadline=pinned.monotonic() + window if once else float("inf"),
+            pinned=pinned,
+            arrivals=clock,
+            portal=portal,
+            logs=logs,
+            recorder=root.bridge.recorder,
+            portal_frames=portal_frames,
+            logs_frames=logs_frames,
+            portal_socket=routed.portal_frames(),
+            logs_socket=routed.logs_frames(),
+            stop=serve_watch.stop,
+            on_frame=on_frame,
+            on_idle=on_idle,
+        )
+
+
 async def _serve(
     *,
     endpoint: str,
@@ -836,6 +1262,13 @@ async def _serve(
     session_factory: Callable[[str], feed_transport.WebsocketSession] | None = None,
     operator_ledger_path: Path = PAPER_LEDGER_PATH,
     exits: ExitsSettings | None = None,
+    api_key: str = "",
+    killswitch_path: Path | None = None,
+    health_host: str = "127.0.0.1",
+    health_port: int = 0,
+    health_path: Path | None = None,
+    stale_after_s: float = STALE_AFTER_S,
+    max_run_s: float | None = None,
 ) -> None:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -858,11 +1291,8 @@ async def _serve(
     machinery, composed over live curves instead of fixture curves.
     """
     portal_url = portal_ws_url if portal_ws_url is not None else _ws_url(endpoint)
-    factory = (
-        session_factory
-        if session_factory is not None
-        else lambda url: feed_transport.WebsocketSession(url, clock=clock)
-    )
+    headers = {"x-api-key": api_key} if api_key else None
+    factory = session_factory if session_factory is not None else _default_sessions(clock, headers)
     routed = feed_transport.RoutedReadTransport(
         http=transport,
         portal=factory(portal_url),
@@ -877,6 +1307,8 @@ async def _serve(
     # Tick-ordering guard state for the trader handler: last stepped ts and
     # the out-of-order drop counter (journal notes carry the same facts).
     order_box: dict[str, Any] = {"last_tick_ts": None, "dropped_out_of_order": 0}
+    serve_watch = _ServeWatch(stop=asyncio.Event(), started_mono=clock.monotonic())
+    health_file = health_path if health_path is not None else data_dir / "health.json"
 
     root = await build_live_paper_root(
         mode="paper",
@@ -889,10 +1321,12 @@ async def _serve(
         limits=limits,
         max_age_s=max_age_s,
         max_observations=max_observations,
-        handler=_make_trader_handler(desk_box, root_box, exit_box, order_box),
+        handler=_make_trader_handler(desk_box, root_box, exit_box, order_box, serve_watch),
         autonomy=autonomy,
+        killswitch_path=killswitch_path,
     )
     root_box["root"] = root
+    started: dict[str, Any] = {"server": None, "ceiling": None}
     try:
         # The trading desk over the root's store and adapter. Its runtime and
         # router are the trading path; order placement reads prices through
@@ -910,141 +1344,46 @@ async def _serve(
             price_health=root.health,
         )
 
-        # The exit seat's writes, composed over the root's adapter: a rule
-        # sell is one paper order carrying the position's ticket and full
-        # token units, placed as SELL_SEAT exactly as buys are placed as
-        # BUY_SEAT. A risk refusal is a clean "rejected" outcome for the
-        # rules (the adapter already recorded it); an unknown outcome is
-        # reported as such so the rules hold the position out, never
-        # retrying a sell whose fate is unclear (R18, single-send).
-        exit_ids = IdFactory(clock, make_rng())
-
-        async def _place_serve_sell(
-            mint: str, ticket: str, units: int, rule: str
-        ) -> dict[str, Any]:
-            request = OrderRequest(
-                ticket_id=ticket,
-                mint=mint,
-                side=Side.SELL,
-                decision_id=exit_ids.ulid(),
-                token_units=units,
-                max_slippage_bps=limits.max_slippage_bps,
-                approval_id=f"apr-{exit_ids.ulid()}",
-                exit_reason=cast(ExitRuleReason, rule) if rule in EXIT_REASONS else None,
-                correlation_id=_SERVE_CORRELATION_ID,
-            )
-            try:
-                with bind_calling_seat(SELL_SEAT):
-                    fill = await root.adapter.place(request)
-            except OrderRejectedError as exc:
-                return {"status": "rejected", "reason": str(exc)}
-            except OrderUnknownError as exc:
-                return {"status": "unknown", "reason": str(exc)}
-            return {"status": str(fill.status), "reason": fill.reason or ""}
-
-        async def _close_serve_graduated(
-            mint: str, last_s: int, last_t: int
-        ) -> dict[str, Any] | None:
-            with bind_calling_seat(SELL_SEAT):
-                return await root.adapter.close_on_graduation(
-                    mint, last_s=last_s, last_t=last_t, source="paper"
-                )
-
-        exit_box["rules"] = ExitRules(
-            store=root.store,
-            # ExitRules annotates the concrete fixture source; it relies
-            # only on the async curve read and last_open_reserves, which
-            # the live source provides over the price source.
-            curves=cast(FixtureCurveSource, _LiveCurveSource(root.prices)),
-            exits=exit_settings,
-            clock=clock,
-            place_sell=_place_serve_sell,
-            graduate=_close_serve_graduated,
-        )
-        await root.bridge.bus.start()
-        pinned = PinnedClock(clock)
-        watch = WatchSet(max_watched_mints=WATCH_CAPACITY)
-        mintbook = MintBook(watch=watch)
-        # One metadata book for the serve, shared by both feeds: the portal
-        # feed deposits creation evidence, the logs feed deposits buyer
-        # evidence and stamps it onto the ticks the recorder writes.
-        metadata = MetadataBook()
-        limiter = RollingWindowLimiter(pinned, limit=_RATE_LIMIT, window_s=_RATE_WINDOW_S)
-        portal_frames, logs_frames = _PushFrames(), _PushFrames()
-        # One supervisor per feed: the pump pins the shared clock to each
-        # arrival in turn, and arrivals interleave across the two sockets, so
-        # a supervisor shared by both feeds would see the other feed's earlier
-        # arrivals as non-monotonic frame timestamps.
-        with (
-            closing(
-                SourceSupervisor(
-                    pinned, make_rng(rng_seed), path=data_dir / "portal-feed-cursor.sqlite"
-                )
-            ) as portal_supervisor,
-            closing(
-                SourceSupervisor(
-                    pinned, make_rng(rng_seed), path=data_dir / "logs-feed-cursor.sqlite"
-                )
-            ) as logs_supervisor,
+        exit_box["rules"] = _serve_exit_rules(root, clock, limits, exit_settings)
+        if _note_recovery(
+            root.store,
+            clock,
+            serve_watch,
+            max_hold_s=exit_settings.max_hold_seconds,
+            health_file=health_file,
+            autonomy=autonomy,
+            killswitch_path=killswitch_path,
         ):
-            portal = PortalFeed(
-                boundary=root.boundary,
-                frames=portal_frames,
-                clock=pinned,
-                supervisor=portal_supervisor,
-                mintbook=mintbook,
-                bridge=root.bridge,
-                limiter=limiter,
-                metadata=metadata,
-            )
-            logs = LogsFeed(
-                boundary=root.boundary,
-                frames=logs_frames,
-                clock=pinned,
-                supervisor=logs_supervisor,
-                watch=watch,
-                bridge=root.bridge,
-                limiter=limiter,
-                metadata=metadata,
-            )
-            window = _ONCE_PUMP_WINDOW_S if pump_window_s is None else pump_window_s
-            await _subscribe_with_retry(
-                portal,
-                logs,
-                clock=pinned,
-                deadline=pinned.monotonic() + window if once else None,
-            )
-            if once:
-                await _pump(
-                    clock=pinned,
-                    arrivals=clock,
-                    deadline=pinned.monotonic() + window,
-                    portal=portal,
-                    logs=logs,
-                    recorder=root.bridge.recorder,
-                    portal_frames=portal_frames,
-                    logs_frames=logs_frames,
-                    portal_socket=routed.portal_frames(),
-                    logs_socket=routed.logs_frames(),
-                    mints=None,
-                )
-            else:
-                await _pump_until_stopped(
-                    _pump(
-                        clock=pinned,
-                        arrivals=clock,
-                        deadline=float("inf"),
-                        portal=portal,
-                        logs=logs,
-                        recorder=root.bridge.recorder,
-                        portal_frames=portal_frames,
-                        logs_frames=logs_frames,
-                        portal_socket=routed.portal_frames(),
-                        logs_socket=routed.logs_frames(),
-                        mints=None,
-                    )
-                )
+            return
+        await root.bridge.bus.start()
+        await _subscribe_and_pump(
+            root=root,
+            routed=routed,
+            clock=clock,
+            data_dir=data_dir,
+            rng_seed=rng_seed,
+            once=once,
+            pump_window_s=pump_window_s,
+            serve_watch=serve_watch,
+            health_file=health_file,
+            autonomy=autonomy,
+            killswitch_path=killswitch_path,
+            stale_after_s=stale_after_s,
+            health_host=health_host,
+            health_port=health_port,
+            max_run_s=max_run_s,
+            started=started,
+        )
     finally:
+        ceiling = started["ceiling"]
+        server = started["server"]
+        if ceiling is not None:
+            ceiling.cancel()
+            await asyncio.gather(ceiling, return_exceptions=True)
+        if server is not None:
+            await server.stop()
+        serve_watch.last_health_mono = clock.monotonic()
+        _write_serve_health(health_file, serve_watch, autonomy=autonomy, stopped=True)
         await root.bridge.bus.shutdown()
         root.close()
         await routed.aclose()
@@ -1067,18 +1406,30 @@ def serve_once(
     session_factory: Callable[[str], feed_transport.WebsocketSession] | None = None,
     operator_ledger_path: Path = PAPER_LEDGER_PATH,
     exits: ExitsSettings | None = None,
+    api_key: str = "",
+    killswitch_path: Path | None = None,
+    health_host: str = "127.0.0.1",
+    health_port: int = 0,
+    health_path: Path | None = None,
+    stale_after_s: float = STALE_AFTER_S,
+    max_run_s: float | None = None,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
     ``once`` subscribes and pumps for one bounded window (``pump_window_s``,
     default :data:`_ONCE_PUMP_WINDOW_S`). Without it, the pump runs until
-    SIGTERM or SIGINT. Returns 0.
+    SIGTERM, SIGINT, or the operator kill switch. Returns 0.
 
     ``operator_ledger_path`` is where the operator autonomy level is read
     from (once, at startup); it defaults to the canonical paper ledger path
     and is never written by the serve. ``exits`` carries the operator's
     exit settings (the Settings [exits] block); the model defaults apply
-    when it is not passed.
+    when it is not passed. ``api_key`` is sent as an ``x-api-key`` header on
+    the read-only RPC sockets and is never logged. ``killswitch_path`` is the
+    desk latch (``var/desk/KILLSWITCH``); when it is set the serve journals
+    the stop and returns. A silence longer than ``stale_after_s`` after a
+    live frame journals ``DataStale`` and refuses new buys until a frame
+    returns. Startup reconciles open positions from the serve ledger.
     """
     asyncio.run(
         _serve(
@@ -1097,6 +1448,13 @@ def serve_once(
             session_factory=session_factory,
             operator_ledger_path=operator_ledger_path,
             exits=exits,
+            api_key=api_key,
+            killswitch_path=killswitch_path,
+            health_host=health_host,
+            health_port=health_port,
+            health_path=health_path,
+            stale_after_s=stale_after_s,
+            max_run_s=max_run_s,
         )
     )
     return 0

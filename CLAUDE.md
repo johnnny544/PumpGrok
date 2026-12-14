@@ -52,7 +52,8 @@ here. Full gate bundle is `make check` (see `Makefile`).
 - `make test` runs the suite via `pytest -q` as defined in `Makefile`.
 - `./scripts/check.sh` runs the repo consistency checks referenced by `Makefile`.
 - `uv run pumpgrok run --mode paper --once --replay tests/fixtures/replay/smoke` runs one offline paper cycle over `tests/fixtures/replay/smoke` (see `src/pumpgrok/cli/verbs_state.py`).
-- `uv run pumpgrok run --mode paper --serve --replay tests/fixtures/replay/smoke` serves `/healthz` and `/metrics` in a replay loop; `src/pumpgrok/cli/verbs_state.py` requires `--replay <dir>` without `--once` for `run --serve`.
+- `uv run pumpgrok run --mode paper --serve --replay tests/fixtures/replay/smoke` serves `/healthz` and `/metrics` in a replay loop.
+- `uv run pumpgrok run --mode paper` paper-trades continuously on live pump.fun data into `var/live-serve/ledger.sqlite` (`source=paper`) until SIGTERM or the kill switch. Set `PUMPGROK_RPC__ENDPOINTS` and, for a paid provider, `PUMPGROK_RPC__API_KEY`. See `docs/runbooks/start_stop.md`.
 - `uv run pumpgrok doctor` prints effective config and killswitch state via `src/pumpgrok/cli/verbs_ops.py`.
 
 ## Architecture
@@ -95,12 +96,12 @@ Planning state and per-task evidence live outside the product tree.
 Paper-only by default; live mode refuses to start unless every precondition in
 `src/pumpgrok/cli/verbs_state.py` is met.
 
-- `run` accepts `--mode paper --once --replay <dir>` (one cycle) and `--serve --replay <dir>` (loop); `--record`, `--duration` and other combinations exit not-implemented (`src/pumpgrok/cli/verbs_state.py`, `_run`, lines 68-83).
+- `run` accepts `--mode paper --once --replay <dir>` (one cycle), `--serve --replay <dir>` (replay loop), and `--mode paper` with no replay (continuous live-data paper). `--serve --once` and `--duration` without `--record` exit not-implemented (`src/pumpgrok/cli/verbs_state.py`).
 - `run --mode live` evaluates `LiveGate` in `src/pumpgrok/cli/verbs_state.py` (`_run`, lines 57-67) and refuses with exit code `3` (`EXIT_LIVE` in `src/pumpgrok/cli/codes.py`) when any precondition is unmet.
 Paper-only by default; live mode refuses to start unless every precondition defined in
 `src/pumpgrok/execution/live/live_gate.py` is met (`_run` in `src/pumpgrok/cli/verbs_state.py` enforces it).
 
-- `run` accepts `--mode paper --once --replay <dir>` (one cycle), `--serve --replay <dir>` (loop), and `--record <dataset> --duration <seconds>` (records and seals a live-paper dataset under `var/datasets/`; needs an RPC endpoint; refused with `--replay` and in live mode). `--duration` without `--record`, and other combinations, exit not-implemented (`src/pumpgrok/cli/verbs_state.py`, `_run` and `_mode_refusal`).
+- `run` accepts `--mode paper --once --replay <dir>` (one cycle), `--serve --replay <dir>` (replay loop), `--mode paper` with no replay (continuous live-data paper into `var/live-serve/ledger.sqlite`), and `--record <dataset> --duration <seconds>` (records and seals a live-paper dataset under `var/datasets/`; needs an RPC endpoint; refused with `--replay` and in live mode). `--duration` without `--record`, and `--serve --once`, exit not-implemented (`src/pumpgrok/cli/verbs_state.py`, `_run` and `_mode_refusal`).
 - `run --mode live` evaluates `LiveGate` in `src/pumpgrok/cli/verbs_state.py` (`_run`) and refuses with exit code `3` (`EXIT_LIVE` in `src/pumpgrok/cli/codes.py`) when any precondition is unmet.
 - Secrets arrive only as `PUMPGROK_*` env vars per `src/pumpgrok/config/settings.py`; key-bearing endpoint values are refused at startup (see `RpcSettings` in `src/pumpgrok/config/settings.py`).
 - Paid-provider keys travel in `api_key` and are sent as a header, never embedded in endpoint URLs (see `src/pumpgrok/config/settings.py`).

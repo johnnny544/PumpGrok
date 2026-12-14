@@ -126,6 +126,44 @@ def test_size_lamports_is_a_construction_parameter() -> None:
     assert [intent.size_lamports for intent in intents2] == [1_000_000]
 
 
+def test_breakout_stands_down_when_the_slice_cannot_pay_and_can_still_fire() -> None:
+    """No budget left is a quiet no-intent, and the mint is not consumed.
+
+    The live desk was logging ``over-slice spend: requested 350000000 of 0
+    remaining`` on every later breakout. The strategy must not emit that
+    buy, and a mint that broke out while the slice was empty must still be
+    allowed to fire once the slice can pay.
+    """
+    ticks = [
+        Tick(ts=1.0, mint="M", price_lamports=100_000),
+        Tick(ts=2.0, mint="M", price_lamports=120_000),
+    ]
+    strategy = MomentumBreakoutStrategy({"breakout_bps": 100, "size_lamports": 350_000_000})
+    empty = Allocation(0, {"momentum_breakout": 0})
+    assert (
+        StrategyRuntime(Tape.from_ticks(ticks), {"momentum_breakout": strategy}, empty).run() == []
+    )
+    assert empty.available("momentum_breakout") == 0
+
+    funded = Allocation(350_000_000, {"momentum_breakout": 350_000_000})
+    intents = StrategyRuntime(Tape.from_ticks(ticks), {"momentum_breakout": strategy}, funded).run()
+    assert [intent.size_lamports for intent in intents] == [350_000_000]
+    assert funded.available("momentum_breakout") == 0
+
+
+def test_breakout_does_not_spend_a_remainder_smaller_than_the_size() -> None:
+    ticks = [
+        Tick(ts=1.0, mint="M", price_lamports=100_000),
+        Tick(ts=2.0, mint="M", price_lamports=120_000),
+    ]
+    strategy = MomentumBreakoutStrategy({"breakout_bps": 100, "size_lamports": 350_000_000})
+    short = Allocation(200_000_000, {"momentum_breakout": 200_000_000})
+    assert (
+        StrategyRuntime(Tape.from_ticks(ticks), {"momentum_breakout": strategy}, short).run() == []
+    )
+    assert short.available("momentum_breakout") == 200_000_000
+
+
 def test_size_lamports_must_be_a_positive_integer() -> None:
     for bad in (0, -1, 1.5, True, "200000000"):
         with pytest.raises(ValueError):

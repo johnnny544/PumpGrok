@@ -4,8 +4,11 @@
 for each tape tick it calls ``on_tick`` on every registered strategy,
 then ``decide`` once per strategy with a frozen context, and charges each
 emitted :class:`~pumpgrok.strategies.base.Intent` against the strategy's
-capital slice in the allocation. An over-slice Intent raises
-:class:`AllocationError` (fail closed, never borrows across slices).
+capital slice in the allocation. A buy the slice cannot fund is
+dropped and is not charged: an exhausted slice is a quiet stand-down,
+not a drive failure. :meth:`~pumpgrok.strategies.allocation.Allocation.spend`
+still refuses an over-slice call (fail closed, never clamps, never
+borrows across slices).
 Hooks see the tape as of the current tick (prefix containment), so a
 hook cannot observe a future tick through the context. Contexts are
 frozen dataclasses, so mutation raises ``FrozenInstanceError``. The
@@ -32,7 +35,16 @@ class _RuntimeContext(StrategyContext):
 
 
 class StrategyRuntime:
-    """Drive strategies one tick at a time under slice accounting."""
+    """Drive strategies one tick at a time under slice accounting.
+
+    Buy intents are charged only when the slice can pay the whole size.
+    A buy larger than the lamports still in the slice is omitted from the
+    returned intents and :meth:`Allocation.spend` is not called, so a
+    later tick does not raise :class:`AllocationError` just because the
+    budget is already used. Anything that does call ``spend`` past the
+    slice still raises, and one strategy's slice is never borrowed to
+    pay another's.
+    """
 
     def __init__(
         self,
@@ -60,11 +72,13 @@ class StrategyRuntime:
         prefix = tuple(self._ticks[: index + 1])
         for strategy_id, strategy in self._strategies.items():
             strategy.on_tick(tick)
+            remaining = self._allocation.available(strategy_id)
             intent = strategy.decide(
                 _RuntimeContext(
                     tape=prefix,
                     params=dict(self._params.get(strategy_id, {})),
                     now=tick.ts,
+                    slice_remaining_lamports=remaining,
                 )
             )
             if intent is None:
@@ -73,6 +87,13 @@ class StrategyRuntime:
                 raise ValueError(
                     f"strategy {strategy_id!r} emitted an intent for {intent.strategy_id!r}"
                 )
+            # A buy the slice cannot fund is a stand-down, not a failed
+            # drive. The live serve journals every exception from step()
+            # as "strategy drive failed"; requesting a spend of an empty
+            # slice did that on every later breakout. spend() is not
+            # called, so the slice is not clamped and not borrowed.
+            if intent.side == "buy" and intent.size_lamports > remaining:
+                continue
             self._allocation.spend(intent.strategy_id, intent.size_lamports)
             intents.append(intent)
         return intents

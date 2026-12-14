@@ -180,11 +180,13 @@ def test_serve_binds_port_and_serves_both_endpoints(tmp_path: Path) -> None:
         store.close()
 
 
-def test_serve_cli_needs_a_replay_dir(
+def test_serve_without_replay_is_gated_and_writes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """`--serve` without a replay dir is the live-data paper desk, gated before any file."""
     monkeypatch.chdir(tmp_path)
-    assert main(["run", "--mode", "paper", "--serve"]) == 5
+    assert main(["run", "--mode", "paper", "--serve"]) == 1
+    assert "seat_tool_access: missing" in capsys.readouterr().err
     assert not (tmp_path / "var").exists()
 
 

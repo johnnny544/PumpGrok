@@ -414,6 +414,42 @@ def _operator_ledger(path: Path, policy: str) -> Path:
     return path
 
 
+def test_restart_reconciles_open_position_and_refuses_a_second_buy(tmp_path: Path) -> None:
+    """A second serve reads the paper ledger, journals the open mint, and does not buy it again."""
+    operator_ledger = _operator_ledger(tmp_path / "operator" / "ledger.sqlite", "autonomous-paper")
+    assert _serve(tmp_path, operator_ledger) == 0
+
+    store = LedgerStore(tmp_path / "serve" / "ledger.sqlite")
+    try:
+        placed = store.read(types=["OrderPlaced"], limit=None)
+        fills = store.read(types=["FillRecorded"], limit=None)
+    finally:
+        store.close()
+    assert placed, "the first serve must place a paper order"
+    assert all(event.get("source") == "paper" for event in placed)
+    assert fills and all(event.get("source") == "paper" for event in fills)
+    mint = str(placed[0]["payload"]["mint"])
+
+    assert _serve(tmp_path, operator_ledger) == 0
+
+    store = LedgerStore(tmp_path / "serve" / "ledger.sqlite")
+    try:
+        notes = [
+            str(event.get("payload", {}).get("text", ""))
+            for event in store.read(types=["JournalNote"], limit=None)
+        ]
+        placed_again = store.read(types=["OrderPlaced"], limit=None)
+        fills_again = store.read(types=["FillRecorded"], limit=None)
+        rejected = store.read(types=["OrderRejected"], limit=None)
+    finally:
+        store.close()
+    assert any(f"restart recovery: 1 open positions {mint}" in note for note in notes)
+    assert len(placed_again) == len(placed)
+    assert len(fills_again) == len(fills)
+    assert any(event.get("payload", {}).get("reason") == "already_open" for event in rejected)
+    assert all(event.get("source") == "paper" for event in rejected)
+
+
 def test_serve_trades_on_paper_at_autonomous_paper(tmp_path: Path) -> None:
     """Scripted breakout -> strategy intent -> paper fill in the serve ledger.
 

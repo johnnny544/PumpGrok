@@ -106,13 +106,24 @@ def _object_payload(raw: object) -> dict[str, object]:
 
 
 class HttpxJsonRpc:
-    """JSON-RPC POST over httpx. Constructed only by ``make_read_transport``."""
+    """JSON-RPC POST over httpx. Constructed only by ``make_read_transport``.
+
+    A paid-provider key travels as an ``x-api-key`` header and is never written
+    into the URL, the recorded frame, or a log line.
+    """
+
+    def __init__(self, *, api_key: str = "") -> None:
+        self._api_key = api_key
 
     async def send(self, url: str, frame: dict[str, object]) -> object:
+        headers = {"x-api-key": self._api_key} if self._api_key else None
         async with httpx.AsyncClient(
             timeout=_HTTP_TIMEOUT_S, trust_env=False, proxy=_env_proxy()
         ) as client:
-            response = await client.post(url, json=frame)
+            if headers is None:
+                response = await client.post(url, json=frame)
+            else:
+                response = await client.post(url, json=frame, headers=headers)
             response.raise_for_status()
             body = response.json()
         if not isinstance(body, dict):
@@ -120,10 +131,14 @@ class HttpxJsonRpc:
         return body
 
 
-def make_read_transport(endpoint: str) -> ReadTransport:
-    """The only socket factory. Validates the endpoint, then builds the HTTP transport."""
+def make_read_transport(endpoint: str, *, api_key: str = "") -> ReadTransport:
+    """The only socket factory. Validates the endpoint, then builds the HTTP transport.
+
+    ``api_key`` is sent as an ``x-api-key`` header when non-empty. The endpoint
+    itself stays a keyless URL; a key-bearing URL is refused by the boundary.
+    """
     _validate_endpoint(endpoint)
-    return HttpxJsonRpc()
+    return HttpxJsonRpc(api_key=api_key)
 
 
 async def open_websocket(url: str, *, stream: str) -> AsyncIterator[object]:
@@ -177,11 +192,14 @@ class WebsocketSession:
         *,
         clock: Clock | None = None,
         connect_fn: Callable[..., Any] | None = None,
+        additional_headers: Mapping[str, str] | None = None,
     ) -> None:
         _validate_endpoint(url)
         self._url = url
         self._clock = clock if clock is not None else WallClock()
         self._connect_fn = connect_fn
+        # Header values are sent on the upgrade and never logged.
+        self._additional_headers = dict(additional_headers or {})
         self._context: Any = None
         self._socket: Any = None
         self._reader: asyncio.Task[None] | None = None
@@ -207,7 +225,10 @@ class WebsocketSession:
 
     async def _open(self) -> Any:
         factory = self._connect_fn if self._connect_fn is not None else connect
-        context = factory(self._url, proxy=_env_proxy(), max_queue=_WS_MAX_QUEUE)
+        kwargs: dict[str, Any] = {"proxy": _env_proxy(), "max_queue": _WS_MAX_QUEUE}
+        if self._additional_headers:
+            kwargs["additional_headers"] = dict(self._additional_headers)
+        context = factory(self._url, **kwargs)
         try:
             socket = await context.__aenter__()
         except Exception as exc:

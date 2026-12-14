@@ -260,6 +260,7 @@ async def build_live_paper_root(
     rent_rpc: RentRpc | None = None,
     handler: EventHandler | None = None,
     autonomy: Literal["manual-ticket", "autonomous-paper"] | None = None,
+    killswitch_path: Path | None = None,
 ) -> LivePaperRoot:
     """Build the live-data paper root over a read-only ``endpoint`` and ``transport``.
 
@@ -319,7 +320,9 @@ async def build_live_paper_root(
             limits=limits,
             mode="paper",
             autonomy=autonomy if autonomy is not None else "manual-ticket",
-            killswitch_path=killswitch_file(data_dir),
+            killswitch_path=(
+                killswitch_path if killswitch_path is not None else killswitch_file(data_dir)
+            ),
             get_reserves=reserves.get,
         )
         adapter = build_paper_adapter(

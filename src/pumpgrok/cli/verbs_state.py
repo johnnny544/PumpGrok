@@ -58,7 +58,7 @@ from pumpgrok.execution.live.live_gate import LiveGate, refusal_lines
 from pumpgrok.ledger import operator_choices as oc
 from pumpgrok.ledger.active_set import read_active_param_set
 from pumpgrok.ledger.autonomy import autonomy_rows, read_autonomy
-from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
+from pumpgrok.ledger.paths import DESK_DATA_DIR, PAPER_LEDGER_PATH, SERVE_LEDGER_PATH
 from pumpgrok.ledger.store import LedgerInconsistent, LedgerStore
 from pumpgrok.ledger.tickets import allocate_ticket
 from pumpgrok.promotion.demote import demote
@@ -267,15 +267,33 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
     blocked, wake_mode = _run_start_block(args, settings)
     if blocked is not None:
         return blocked
+    if _continuous_paper_args(args):
+        return _run_live_paper(args, settings)
     if args.serve:
         return _serve_replay_loop(Path(args.replay), settings, wake_mode)
     return _skip_cycle(Path(args.replay), settings, wake_mode)
+
+
+def _continuous_paper_args(args: argparse.Namespace) -> bool:
+    """True for a live-data paper run: no replay dataset and no recorder flags.
+
+    ``--once`` bounds the window. ``--serve`` without ``--replay`` is the same
+    long-running paper desk. ``--serve --once`` stays refused. Replay serve
+    and the one-shot replay checkpoint are not this path.
+    """
+    if getattr(args, "record", None) is not None or getattr(args, "duration", None) is not None:
+        return False
+    if getattr(args, "replay", None):
+        return False
+    return not (getattr(args, "serve", False) and getattr(args, "once", False))
 
 
 def _mode_refusal(args: argparse.Namespace) -> int | None:
     """Exit code refusing a `run` argument combination this release does not run, or None."""
     if args.record is None and args.duration is not None:
         return _not_implemented("run --record")
+    if _continuous_paper_args(args):
+        return None
     if args.serve:
         if args.once or not args.replay:
             _say(
@@ -290,6 +308,69 @@ def _mode_refusal(args: argparse.Namespace) -> int | None:
         )
         return EXIT_NOT_IMPLEMENTED
     return None
+
+
+def _run_live_paper(args: argparse.Namespace, settings: Settings) -> int:
+    """Paper-trade on live pump.fun data until SIGTERM or the kill switch.
+
+    ``--once`` pumps one bounded window and exits. The ledger is
+    ``var/live-serve/ledger.sqlite`` with ``source=paper``, which is the book
+    the 14-day paper window reads. Live mode never reaches this function
+    while the live gate is unmet, and a live mode that cleared the gate is
+    still refused here.
+    """
+    if settings.effective_mode != "paper":
+        _say(
+            sys.stderr,
+            "not implemented: this release runs only `run --mode paper --once --replay <dir>`",
+        )
+        return EXIT_NOT_IMPLEMENTED
+    endpoints = [item for item in settings.rpc.endpoints if item]
+    if not endpoints:
+        raise UsageError("continuous paper needs an RPC endpoint (PUMPGROK_RPC__ENDPOINTS)")
+    endpoint = endpoints[0]
+    api_key = settings.rpc.api_key.get_secret_value()
+    try:
+        transport = datafeed_transport.make_read_transport(endpoint, api_key=api_key)
+    except ValueError as exc:
+        raise UsageError("continuous paper endpoint is invalid") from exc
+    once = bool(args.once)
+    port = 0 if once else health_port(settings)
+    # Deferred so importing the CLI does not load the event bus.
+    from pumpgrok.datafeed import feed_loop  # noqa: PLC0415
+
+    ledger = Path("var") / "live-serve" / "ledger.sqlite"
+    health_file = Path("var") / "live-serve" / "health.json"
+    _say(
+        sys.stdout,
+        json.dumps(
+            {
+                "ok": True,
+                "mode": "paper",
+                "once": once,
+                "ledger": str(ledger),
+                "health": str(health_file),
+            }
+        ),
+    )
+    code = feed_loop.serve_once(
+        endpoint=endpoint,
+        transport=transport,
+        clock=WallClock(),
+        data_dir=ledger.parent,
+        budget=settings.risk,
+        limits=settings.limits,
+        once=once,
+        rng_seed=settings.replay.seed,
+        portal_ws_url=settings.data.ws_url,
+        exits=settings.exits,
+        api_key=api_key,
+        killswitch_path=killswitch_file(DESK_DATA_DIR),
+        health_host=settings.health.host,
+        health_port=port,
+    )
+    _say(sys.stdout, json.dumps({"ok": True, "stopped": True, "ledger": str(SERVE_LEDGER_PATH)}))
+    return code
 
 
 def _serve_replay_loop(source: Path, settings: Settings, wake_mode: str) -> int:

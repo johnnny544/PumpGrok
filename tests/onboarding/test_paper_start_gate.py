@@ -2,8 +2,8 @@
 
 A clean environment refuses the paper start, names each missing input and each seat that lacks
 an authenticated decision, and never reaches the startup spy. Complete inputs reach the spy. A
-no-replay run that returns not-implemented is never counted as a passed gate. The paper path
-never constructs the live gate and never reads the wallet settings.
+no-replay run starts the live-data paper desk only after that gate. The paper path never
+constructs the live gate and never reads the wallet settings.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from pumpgrok.cli import verbs_state
-from pumpgrok.cli.codes import EXIT_CONFIG, EXIT_NOT_IMPLEMENTED, EXIT_OK
+from pumpgrok.cli.codes import EXIT_CONFIG, EXIT_OK
 from pumpgrok.cli.dispatch import main
 from pumpgrok.config import settings as settings_mod
 from pumpgrok.core.manifests import EXPECTED_SEAT_IDS, roster_tool_names
@@ -165,15 +165,40 @@ def test_refused_serve_start_never_reaches_the_serve_spy(
     assert startup_spy == []
 
 
-def test_no_replay_run_is_not_counted_as_a_passed_gate(
+def test_no_replay_run_reaches_live_paper_only_after_the_gate(
     startup_spy: list[tuple[str, Path]],
     complete_authority: dict[str, oc.Decision],
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A no-replay paper run is the live-data desk, and only after the start gate."""
+    calls: list[bool] = []
+
+    def _fake_live_paper(_args: object, _settings: object) -> int:
+        calls.append(True)
+        return EXIT_OK
+
+    monkeypatch.setattr(verbs_state, "_run_live_paper", _fake_live_paper)
     code = main(["run", "--mode", "paper"])
     capsys.readouterr()
-    assert code == EXIT_NOT_IMPLEMENTED
-    assert code != EXIT_OK
+    assert code == EXIT_OK
+    assert calls == [True]
+    assert startup_spy == []
+
+
+def test_no_replay_run_without_authority_never_starts(
+    startup_spy: list[tuple[str, Path]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        verbs_state, "_run_live_paper", lambda *_a, **_k: calls.append(True) or EXIT_OK
+    )
+    code = main(["run", "--mode", "paper"])
+    assert code == EXIT_CONFIG
+    assert "seat_tool_access: missing" in capsys.readouterr().err
+    assert calls == []
     assert startup_spy == []
 
 

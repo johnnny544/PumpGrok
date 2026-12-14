@@ -27,7 +27,7 @@ from pumpgrok.cli.validators import (
 from pumpgrok.cli.verbs_state import operator_active_set
 from pumpgrok.cli.wiring import _repo_root
 from pumpgrok.config.sections.v4 import resolve_wake_mode
-from pumpgrok.config.settings import ConfigError, Settings
+from pumpgrok.config.settings import ConfigError, Settings, health_port
 from pumpgrok.core.errors import DataStale, ReplayMissingRecord
 from pumpgrok.core.idempotency import canonical_json
 from pumpgrok.core.units import sol_to_lamports
@@ -40,12 +40,13 @@ from pumpgrok.doctor import (
     installed_job_findings,
     inventory_json,
 )
-from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
+from pumpgrok.ledger.paths import DESK_DATA_DIR, PAPER_LEDGER_PATH
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import WallClock
 from pumpgrok.reporting.daily import DailyReport
 from pumpgrok.reporting.render import render_daily, render_weekly
 from pumpgrok.reporting.weekly import WeeklyReport
+from pumpgrok.risk.killswitch import killswitch_file
 from pumpgrok.supervisor.scheduler import run_once_replay
 from pumpgrok.tools import ensure_paper_genesis
 
@@ -72,10 +73,12 @@ def _live_serve(args: argparse.Namespace, settings: Settings) -> int:
     from pumpgrok.datafeed import feed_loop  # noqa: PLC0415
 
     endpoint = args.rpc
+    api_key = settings.rpc.api_key.get_secret_value()
     try:
-        transport = datafeed_transport.make_read_transport(endpoint)
+        transport = datafeed_transport.make_read_transport(endpoint, api_key=api_key)
     except ValueError as exc:
         raise UsageError("live serve --rpc endpoint is invalid") from exc
+    once = bool(args.once)
     return feed_loop.serve_once(
         endpoint=endpoint,
         transport=transport,
@@ -83,10 +86,14 @@ def _live_serve(args: argparse.Namespace, settings: Settings) -> int:
         data_dir=Path("var") / "live-serve",
         budget=settings.risk,
         limits=settings.limits,
-        once=bool(args.once),
+        once=once,
         rng_seed=settings.replay.seed,
         portal_ws_url=settings.data.ws_url,
         exits=settings.exits,
+        api_key=api_key,
+        killswitch_path=killswitch_file(DESK_DATA_DIR),
+        health_host=settings.health.host,
+        health_port=0 if once else health_port(settings),
     )
 
 

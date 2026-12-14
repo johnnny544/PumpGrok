@@ -63,12 +63,16 @@ def _add_wake_mode(parser: argparse.ArgumentParser) -> None:
 
 def _add_run(verbs: _VerbsAction, mode_option: _Parser) -> None:
     run = verbs.add_parser("run", parents=[mode_option], help="run the desk")
-    run.add_argument("--once", action="store_true", help="run a single cycle and exit")
+    run.add_argument(
+        "--once",
+        action="store_true",
+        help="one replay cycle, or one bounded live-paper window when --replay is omitted",
+    )
     run.add_argument("--replay", metavar="DIR", default=None, help="recorded fixture directory")
     run.add_argument(
         "--serve",
         action="store_true",
-        help="replay a recorded dataset in a loop, serving /healthz and /metrics",
+        help="with --replay, loop that dataset; without it, paper-trade live data until stopped",
     )
     run.add_argument(
         "--record", metavar="DATASET", default=None, help="record a live-paper dataset"

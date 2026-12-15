@@ -40,6 +40,22 @@ class MintBook:
     def held(self) -> tuple[str, ...]:
         return self._watch.held
 
+    @property
+    def candidates(self) -> tuple[str, ...]:
+        return self._watch.candidates
+
+    def __contains__(self, mint: object) -> bool:
+        return mint in self._watch
+
+    def pin(self, mint: str) -> bool:
+        """Hold a mint so a full candidate set cannot evict it.
+
+        Open positions are pinned. A pin of a mint the book has not recorded
+        still occupies a watch slot: logs follow the watch set, not the
+        stage record.
+        """
+        return self._watch.pin(mint)
+
     def admit_created(self, mint: str, ts_utc: str) -> bool:
         """Watch a newly created mint. A repeated creation keeps its first record."""
         self._prune()

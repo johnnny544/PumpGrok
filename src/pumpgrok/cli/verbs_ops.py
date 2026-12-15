@@ -94,6 +94,7 @@ def _live_serve(args: argparse.Namespace, settings: Settings) -> int:
         killswitch_path=killswitch_file(DESK_DATA_DIR),
         health_host=settings.health.host,
         health_port=0 if once else health_port(settings),
+        watch_candidate_max_age_s=settings.datafeed.candidate_max_age_s,
     )
 
 

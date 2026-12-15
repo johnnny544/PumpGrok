@@ -107,6 +107,11 @@ HALT_EVAL_INTERVAL_S = 60.0
 #: 15 minute age cap.
 WATCH_SWEEP_INTERVAL_S = 5.0
 
+#: Cap for the serve's ``live-ticks/feed.jsonl``. At the observed ~24 MB/min
+#: this is about five minutes of raw frames, kept as the newest complete
+#: lines. Sealed dataset recorders are not capped.
+FEED_MAX_BYTES = 128 * 1024 * 1024
+
 #: Sell statuses that booked a reduce or a close. The risk halt runs after
 #: these, not after a rejected or unknown sell.
 _POSITION_REDUCED = frozenset({"filled", "partial"})
@@ -1581,6 +1586,7 @@ async def _serve(
         autonomy=autonomy,
         killswitch_path=killswitch_path,
     )
+    root.bridge.recorder.cap_feed_bytes(FEED_MAX_BYTES)
     root_box["root"] = root
     # Health reads the paper book on every /healthz and health.json write.
     # Recovery's startup snapshot is only the fallback if that read fails.

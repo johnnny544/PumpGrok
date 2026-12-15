@@ -229,9 +229,25 @@ class LiveRecorder:
         self._failed = False
         self._sealed = False
         self._claimed = False
+        # None: keep the whole feed (sealed recordings). A positive cap trims
+        # feed.jsonl to its newest complete lines after each frame.
+        self._max_feed_bytes: int | None = None
         self.recovered_tails: dict[str, int] = {}
+        # A crash during a trim can leave the temporary beside the intact feed.
+        (dataset_dir / f"{FEED_NAME}.trim").unlink(missing_ok=True)
         if _is_resumable(dataset_dir):
             self._resume()
+
+    def cap_feed_bytes(self, max_bytes: int) -> None:
+        """Keep ``feed.jsonl`` at or under ``max_bytes`` by dropping the oldest lines.
+
+        The serve log grows about 24 MB a minute. The cap applies only where the
+        caller sets it. A recorder used to seal a dataset stays uncapped, so the
+        sealed feed is the whole recording.
+        """
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("feed cap must be a positive integer")
+        self._max_feed_bytes = max_bytes
 
     def _resume(self) -> None:
         """Startup recovery: drop each data file's torn final line, then re-derive its span."""
@@ -321,6 +337,30 @@ class LiveRecorder:
             json.dumps(line, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
         ).encode("utf-8")
         self._persist(FEED_NAME, data)
+        self._trim_feed()
+
+    def _trim_feed(self) -> None:
+        """Drop the oldest complete lines once ``feed.jsonl`` is over its cap.
+
+        The kept suffix starts on a line boundary, so a later resume never sees
+        a partial JSON line in the middle of the file. One line longer than the
+        cap is dropped rather than cut in half.
+        """
+        limit = self._max_feed_bytes
+        if limit is None:
+            return
+        path = self.dataset_dir / FEED_NAME
+        if not path.is_file():
+            return
+        data = path.read_bytes()
+        if len(data) <= limit:
+            return
+        start = len(data) - limit
+        newline = data.find(b"\n", start)
+        kept = b"" if newline < 0 or newline + 1 >= len(data) else data[newline + 1 :]
+        temporary = path.with_name(f"{FEED_NAME}.trim")
+        temporary.write_bytes(kept)
+        os.replace(temporary, path)
 
     def _claim_dataset(self) -> None:
         """Refuse a directory holding foreign entries before this recorder's first write."""

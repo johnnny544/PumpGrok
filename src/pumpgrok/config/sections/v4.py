@@ -47,6 +47,10 @@ class DatafeedSettings(BaseModel):
     watch_cap: int = Field(default=32, ge=1, le=1000)
     rate_limit_per_10s: int = Field(default=30, ge=1, le=1000)
     feed_state_dir: str = "var/desk/datafeed"
+    # Serve watch candidates with no open position are released after this
+    # many seconds. The serve's admission cap stays WATCH_CAPACITY (64);
+    # this only bounds how long an unpinned mint occupies a slot.
+    candidate_max_age_s: float = Field(default=900.0, gt=0)
 
 
 class RecorderSettings(BaseModel):

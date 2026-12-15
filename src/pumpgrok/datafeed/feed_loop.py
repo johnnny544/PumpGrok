@@ -18,7 +18,7 @@ import tempfile
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -38,6 +38,7 @@ from pumpgrok.datafeed.price import LivePriceSource
 from pumpgrok.datafeed.readonly import ReadOnlyBoundary, ReadTransport
 from pumpgrok.datafeed.resync import RollingWindowLimiter
 from pumpgrok.datafeed.transport import Arrival, RecordingJsonRpc, read_arrivals
+from pumpgrok.datafeed.watch_policy import WATCH_CANDIDATE_MAX_AGE_S, WatchKeeper
 from pumpgrok.datafeed.watchset import WatchSet
 from pumpgrok.engine.exits import EXIT_REASONS
 from pumpgrok.events.constants import (
@@ -65,6 +66,7 @@ from pumpgrok.replay.live_recorder import (
 from pumpgrok.replay.rng import make_rng
 from pumpgrok.replay.sources import FixtureCurveSource
 from pumpgrok.risk.engine.constants import BUY_SEAT, SELL_SEAT
+from pumpgrok.risk.engine.steps import HALT_ALREADY_ACTIVE
 from pumpgrok.risk.killswitch import env_engaged
 from pumpgrok.risk.limits import EngineLimits
 from pumpgrok.strategies.base import Intent
@@ -92,6 +94,30 @@ WATCH_CAPACITY = 64
 #: The serve desk's strategy set: the repo's canonical default strategy
 #: with the backtest runner's canonical breakout threshold.
 _SERVE_BREAKOUT_BPS = 100
+
+#: How often the serve loop evaluates daily-loss and drawdown halts when no
+#: position has just closed. A close evaluates immediately. Sixty seconds is
+#: short against a halt that otherwise waits for the next buy, and long
+#: enough that ``evaluate_halts`` (a ledger verify plus a fold) is not on
+#: the per-tick path.
+HALT_EVAL_INTERVAL_S = 60.0
+
+#: How often the idle poll ages candidates out of the watch set. Rejection
+#: and position close sweep immediately. Five seconds is well inside the
+#: 15 minute age cap.
+WATCH_SWEEP_INTERVAL_S = 5.0
+
+#: Cap for the serve's ``live-ticks/feed.jsonl``. At the observed ~24 MB/min
+#: this is about five minutes of raw frames, kept as the newest complete
+#: lines. Sealed dataset recorders are not capped.
+FEED_MAX_BYTES = 128 * 1024 * 1024
+
+#: Sell statuses that booked a reduce or a close. The risk halt runs after
+#: these, not after a rejected or unknown sell.
+_POSITION_REDUCED = frozenset({"filled", "partial"})
+
+#: ``evaluate_halts`` verdicts that mean a halt row was just appended.
+_FRESH_HALT = frozenset({"daily_loss", "drawdown"})
 
 
 def _serve_strategy_params(budget: RiskBudget) -> dict[str, dict[str, Any]]:
@@ -132,6 +158,14 @@ class _ServeWatch:
     last_health_mono: float = 0.0
     last_health_write: float = 0.0
     ready: bool = False
+    # Risk halt (daily loss / drawdown), distinct from the kill-switch latch.
+    # Set from evaluate_halts; never cleared because a kill switch flipped.
+    risk_halted: bool = False
+    # None until the first evaluation. Zero is a valid monotonic reading.
+    last_halt_eval_mono: float | None = None
+    last_watch_sweep_mono: float | None = None
+    recovered_mints: tuple[str, ...] = ()
+    open_fold: IncrementalFold = field(default_factory=IncrementalFold)
 
 
 def _kill_engaged(path: Path | None) -> bool:
@@ -201,7 +235,7 @@ def _health_body(watch: _ServeWatch, *, autonomy: str, stopped: bool) -> dict[st
         seats={"desk": {"stale": watch.stale, "cycle": "live-paper"}},
         uptime_s=elapsed,
         open_positions=_live_open_positions(watch),
-        halted=watch.kill,
+        halted=watch.kill or watch.risk_halted,
         data_age_s=watch.data_age_s,
         ledger_seq=watch.ledger_seq,
     )
@@ -252,6 +286,7 @@ def _note_recovery(
         text = f"{text} {mints}"
     _append_serve_note(store, clock, "serve-recovery", text)
     watch.open_positions = len(restored.open_positions)
+    watch.recovered_mints = tuple(sorted(restored.open_positions))
     watch.ledger_seq = store.count()
     watch.ready = True
     watch.last_health_mono = clock.monotonic()
@@ -274,8 +309,13 @@ def _watch_hooks(
     autonomy: str,
     killswitch_path: Path | None,
     stale_after_s: float,
+    on_periodic: Callable[[], None] | None = None,
 ) -> tuple[Callable[[], None], Callable[[], None]]:
-    """Frame and idle hooks: clear or raise DataStale, and stop on the kill switch."""
+    """Frame and idle hooks: clear or raise DataStale, and stop on the kill switch.
+
+    ``on_periodic`` runs on every idle turn. The caller throttles halt
+    evaluation and watch ageing inside it.
+    """
 
     def on_frame() -> None:
         watch.last_frame_mono = clock.monotonic()
@@ -303,6 +343,8 @@ def _watch_hooks(
             watch.last_health_write = now
             watch.ledger_seq = store.count()
             _write_serve_health(health_file, watch, autonomy=autonomy, stopped=False)
+        if on_periodic is not None:
+            on_periodic()
 
     return on_frame, on_idle
 
@@ -482,11 +524,127 @@ class _LiveCurveSource:
         return self._last_open.get(mint)
 
 
+@dataclass
+class _ServeLoop:
+    """Facts the exit cycle and the idle poll share when they evaluate halts.
+
+    ``keeper`` is filled once the portal watch book exists. Until then a
+    sweep is a no-op; halt evaluation only needs the risk engine.
+    """
+
+    watch: _ServeWatch
+    clock: Clock
+    store: LedgerStore
+    risk: Any
+    health_file: Path
+    autonomy: str
+    keeper: WatchKeeper | None = None
+
+
+def _open_mint_names(loop: _ServeLoop) -> tuple[str, ...]:
+    """Mints with a positive token balance, folding only new ledger rows."""
+    store = loop.store
+    meta_equity = store.get_meta("initial_equity_lamports")
+    initial = int(meta_equity) if meta_equity is not None else 0
+    day = format_ts_utc(loop.clock.now())[:10]
+    state = loop.watch.open_fold.fold(
+        store,
+        genesis_key=("paper", initial, day),
+        genesis=lambda: initial_state(source="paper", initial_equity_lamports=initial, day_utc=day),
+    )
+    return tuple(mint for mint, pos in state.positions.items() if int(pos.token_units) > 0)
+
+
+def _halt_eval_due(watch: _ServeWatch, now: float, *, force: bool) -> bool:
+    if force or watch.last_halt_eval_mono is None:
+        return True
+    return now - watch.last_halt_eval_mono >= HALT_EVAL_INTERVAL_S
+
+
+def _evaluate_serve_halts(loop: _ServeLoop, *, force: bool) -> str | None:
+    """Run ``RiskEngine.evaluate_halts`` and mirror a fresh halt into health.
+
+    The same call the buy pipeline uses at the daily-loss step: it appends
+    one ``HaltSet`` (idempotent per reason and UTC day) and does not clear
+    a kill switch. A forced call follows a position close. Otherwise the
+    serve evaluates on ``HALT_EVAL_INTERVAL_S``. Returns the engine verdict,
+    or None when the interval has not elapsed or the engine cannot be read.
+    """
+    now = loop.clock.monotonic()
+    if not _halt_eval_due(loop.watch, now, force=force):
+        return None
+    loop.watch.last_halt_eval_mono = now
+    risk = loop.risk
+    if risk is None or not hasattr(risk, "evaluate_halts"):
+        return None
+    try:
+        verdict = risk.evaluate_halts(source="paper", correlation_id=_SERVE_CORRELATION_ID)
+    except Exception as exc:  # a failed check is recorded, never raised
+        log.warning("serve halt evaluation failed: %s", type(exc).__name__)
+        try:
+            _append_serve_note(
+                loop.store,
+                loop.clock,
+                "serve-halt",
+                f"halt evaluation failed: {exc}",
+            )
+        except Exception:
+            log.warning("serve halt failure note was not written")
+        return None
+    was_halted = loop.watch.risk_halted
+    loop.watch.risk_halted = verdict in _FRESH_HALT or verdict == HALT_ALREADY_ACTIVE
+    if verdict in _FRESH_HALT or loop.watch.risk_halted != was_halted:
+        loop.watch.last_health_mono = loop.clock.monotonic()
+        _write_serve_health(loop.health_file, loop.watch, autonomy=loop.autonomy, stopped=False)
+    return verdict if isinstance(verdict, str) else None
+
+
+def _sweep_serve_watch(
+    loop: _ServeLoop, *, force: bool, rejected: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """Pin open positions and release rejected, closed, and aged-out mints."""
+    keeper = loop.keeper
+    if keeper is None:
+        return ()
+    now_mono = loop.clock.monotonic()
+    last_sweep = loop.watch.last_watch_sweep_mono
+    if force or last_sweep is None:
+        due = True
+    else:
+        elapsed = now_mono - last_sweep
+        due = elapsed >= WATCH_SWEEP_INTERVAL_S
+    if not due and not rejected:
+        return ()
+    loop.watch.last_watch_sweep_mono = now_mono
+    try:
+        open_mints = _open_mint_names(loop)
+    except Exception as exc:
+        log.warning("watch sweep skipped; open positions unreadable: %s", type(exc).__name__)
+        return ()
+    released = keeper.maintain(now=loop.clock.now(), open_mints=open_mints, rejected=rejected)
+    if released:
+        log.info("watch released %d mint(s)", len(released))
+    return released
+
+
+def _finish_exit_watch(loop: _ServeLoop | None, *, closed: bool) -> None:
+    """After an exit cycle: halt if something closed, then refresh the watch."""
+    if loop is None:
+        return
+    try:
+        if closed:
+            _evaluate_serve_halts(loop, force=True)
+        _sweep_serve_watch(loop, force=True)
+    except Exception as exc:
+        log.warning("serve exit watch follow-up failed: %s", type(exc).__name__)
+
+
 async def _run_exit_cycle(
     desk: LivePaperDesk,
     root: LivePaperRoot,
     exit_box: dict[str, Any],
     ts: float,
+    loop: _ServeLoop | None = None,
 ) -> None:
     """One serve exit cycle at tick time ``ts``; journaled, never raised.
 
@@ -501,6 +659,9 @@ async def _run_exit_cycle(
     risk engine refuses every new buy while its book is unmarked. Sells
     the rules place land in the ledger through the paper adapter; each
     is journaled here as well, so the serve's own record shows them.
+    A filled or partial sell, and a blind flatten, are position closes:
+    the daily-loss and drawdown halts are evaluated immediately after
+    them, the same ``evaluate_halts`` the buy pipeline uses.
     """
     rules = exit_box.get("rules")
     if rules is None:
@@ -510,16 +671,21 @@ async def _run_exit_cycle(
         return
     exit_box["last_check"] = ts
     blind_closed: list[str] = []
+    sells: list[Any] = []
+    closed = False
     try:
         await root.adapter.mark_open_positions()
-        sells = await rules.check(ts)
+        sells = list(await rules.check(ts))
+        closed = any(str(sell.status) in _POSITION_REDUCED for sell in sells)
         for position in await root.adapter.positions():
             row = await root.adapter.check_blind(
                 position.mint, correlation_id=_SERVE_CORRELATION_ID
             )
             if row is not None:
                 blind_closed.append(position.mint)
+                closed = True
     except Exception as exc:  # a failed cycle is recorded, never raised
+        _finish_exit_watch(loop, closed=closed)
         _append_serve_note(
             desk.store,
             desk.clock,
@@ -541,6 +707,7 @@ async def _run_exit_cycle(
             f"serve-exit|{sell.mint}|{sell.rule}|{ts}",
             f"exit {sell.rule} {sell.mint}: {sell.status} {sell.reason}".rstrip(),
         )
+    _finish_exit_watch(loop, closed=closed)
 
 
 def _step_in_order(desk: LivePaperDesk, order: dict[str, Any], tick: Tick) -> list[Intent] | None:
@@ -575,6 +742,8 @@ def _make_trader_handler(
     exit_box: dict[str, Any],
     order_box: dict[str, Any] | None = None,
     watch: _ServeWatch | None = None,
+    *,
+    loop_box: dict[str, _ServeLoop] | None = None,
 ) -> Callable[[Event], Awaitable[None]]:
     """Build the serve's bus handler: curve ticks drive the trading desk.
 
@@ -602,6 +771,10 @@ def _make_trader_handler(
     order.setdefault("last_tick_ts", None)
     order.setdefault("dropped_out_of_order", 0)
     drive_lock = asyncio.Lock()
+    loops = loop_box if loop_box is not None else {}
+
+    def _loop() -> _ServeLoop | None:
+        return loops.get("loop")
 
     async def _trade_on_tick(event: Event) -> None:
         """Drive the strategy runtime from one bus event; never raise.
@@ -648,15 +821,18 @@ def _make_trader_handler(
                 f"strategy drive failed for {mint}: {exc}",
             )
             return
-        await _route_or_hold(desk, intents, watch)
+        await _route_or_hold(desk, intents, watch, _loop())
         if root is not None:
-            await _run_exit_cycle(desk, root, exit_box, tick.ts)
+            await _run_exit_cycle(desk, root, exit_box, tick.ts, _loop())
 
     return _trade_on_tick
 
 
 async def _route_or_hold(
-    desk: LivePaperDesk, intents: list[Intent], watch: _ServeWatch | None
+    desk: LivePaperDesk,
+    intents: list[Intent],
+    watch: _ServeWatch | None,
+    loop: _ServeLoop | None = None,
 ) -> None:
     """Route intents, or journal buy refusals while data is stale or the kill switch is set.
 
@@ -665,7 +841,7 @@ async def _route_or_hold(
     is allowed through. The pump's idle poll is what ends the process.
     """
     if watch is None or not (watch.kill or watch.stale):
-        await _route_intents(desk, intents)
+        await _route_intents(desk, intents, loop)
         return
     reason = "kill switch" if watch.kill else "DataStale"
     held = [intent for intent in intents if intent.side == "buy"]
@@ -673,10 +849,28 @@ async def _route_or_hold(
     for intent in held:
         _journal_serve_refusal(desk.store, desk.clock, intent, reason)
     if selling:
-        await _route_intents(desk, selling)
+        await _route_intents(desk, selling, loop)
 
 
-async def _route_intents(desk: LivePaperDesk, intents: list[Intent]) -> None:
+def _watch_rejection(loop: _ServeLoop | None, intent: Intent, reason: str) -> None:
+    """Release a buy the strategy router or the risk engine refused.
+
+    A kill-switch or stale-data hold is not a rejection of the mint: the
+    mint stays watched so a later clear can still trade it. A below-autonomy
+    refusal is the same kind of hold. An open position is never released.
+    """
+    if loop is None or intent.side != "buy":
+        return
+    if reason.startswith("below autonomous-paper"):
+        return
+    if reason in ("kill switch", "DataStale"):
+        return
+    _sweep_serve_watch(loop, force=True, rejected=(intent.mint,))
+
+
+async def _route_intents(
+    desk: LivePaperDesk, intents: list[Intent], loop: _ServeLoop | None = None
+) -> None:
     """Route each intent through the desk's router as the buy seat; never raise."""
     for intent in intents:
         try:
@@ -685,9 +879,14 @@ async def _route_intents(desk: LivePaperDesk, intents: list[Intent]) -> None:
             # come from BUY_SEAT, so bind it for the route, exactly as
             # the seat runtime binds it around the exec.place tool.
             with bind_calling_seat(BUY_SEAT):
-                await desk.router.route(intent)
+                result = await desk.router.route(intent)
+            if loop is not None and result.status == "placed":
+                _sweep_serve_watch(loop, force=True)
+            elif result.status == "refused":
+                _watch_rejection(loop, intent, result.reason)
         except Exception as exc:  # a failed placement is a recorded refusal
             _journal_serve_refusal(desk.store, desk.clock, intent, f"place failed: {exc}")
+            _watch_rejection(loop, intent, f"place failed: {exc}")
 
 
 _POLL_S = 0.05
@@ -1212,11 +1411,16 @@ async def _subscribe_and_pump(
     health_port: int,
     max_run_s: float | None,
     started: dict[str, Any],
+    loop: _ServeLoop | None = None,
+    watch_candidate_max_age_s: float = WATCH_CANDIDATE_MAX_AGE_S,
 ) -> None:
     """Subscribe both feeds and pump until the window, a signal, or the kill switch."""
     pinned = PinnedClock(clock)
     mint_watch = WatchSet(max_watched_mints=WATCH_CAPACITY)
     mintbook = MintBook(watch=mint_watch)
+    if loop is not None:
+        loop.keeper = WatchKeeper(mintbook, max_age_s=watch_candidate_max_age_s)
+        loop.keeper.pin_open(serve_watch.recovered_mints)
     metadata = MetadataBook()
     limiter = RollingWindowLimiter(pinned, limit=_RATE_LIMIT, window_s=_RATE_WINDOW_S)
     portal_frames, logs_frames = _PushFrames(), _PushFrames()
@@ -1251,6 +1455,13 @@ async def _subscribe_and_pump(
             metadata=metadata,
         )
         window = _ONCE_PUMP_WINDOW_S if pump_window_s is None else pump_window_s
+
+        def _on_periodic() -> None:
+            if loop is None:
+                return
+            _evaluate_serve_halts(loop, force=False)
+            _sweep_serve_watch(loop, force=False)
+
         on_frame, on_idle = _watch_hooks(
             root.store,
             clock,
@@ -1259,6 +1470,7 @@ async def _subscribe_and_pump(
             autonomy=autonomy,
             killswitch_path=killswitch_path,
             stale_after_s=stale_after_s,
+            on_periodic=_on_periodic,
         )
         if health_port > 0:
             server = _health_server(clock, serve_watch, autonomy)
@@ -1314,6 +1526,7 @@ async def _serve(
     health_path: Path | None = None,
     stale_after_s: float = STALE_AFTER_S,
     max_run_s: float | None = None,
+    watch_candidate_max_age_s: float = WATCH_CANDIDATE_MAX_AGE_S,
 ) -> None:
     """Serve the live-data paper desk: subscribe on the sockets, then pump them.
 
@@ -1354,6 +1567,7 @@ async def _serve(
     order_box: dict[str, Any] = {"last_tick_ts": None, "dropped_out_of_order": 0}
     serve_watch = _ServeWatch(stop=asyncio.Event(), started_mono=clock.monotonic())
     health_file = health_path if health_path is not None else data_dir / "health.json"
+    loop_box: dict[str, _ServeLoop] = {}
 
     root = await build_live_paper_root(
         mode="paper",
@@ -1366,10 +1580,13 @@ async def _serve(
         limits=limits,
         max_age_s=max_age_s,
         max_observations=max_observations,
-        handler=_make_trader_handler(desk_box, root_box, exit_box, order_box, serve_watch),
+        handler=_make_trader_handler(
+            desk_box, root_box, exit_box, order_box, serve_watch, loop_box=loop_box
+        ),
         autonomy=autonomy,
         killswitch_path=killswitch_path,
     )
+    root.bridge.recorder.cap_feed_bytes(FEED_MAX_BYTES)
     root_box["root"] = root
     # Health reads the paper book on every /healthz and health.json write.
     # Recovery's startup snapshot is only the fallback if that read fails.
@@ -1403,6 +1620,14 @@ async def _serve(
             killswitch_path=killswitch_path,
         ):
             return
+        loop_box["loop"] = _ServeLoop(
+            watch=serve_watch,
+            clock=clock,
+            store=root.store,
+            risk=root.risk,
+            health_file=health_file,
+            autonomy=autonomy,
+        )
         await root.bridge.bus.start()
         await _subscribe_and_pump(
             root=root,
@@ -1421,6 +1646,8 @@ async def _serve(
             health_port=health_port,
             max_run_s=max_run_s,
             started=started,
+            loop=loop_box["loop"],
+            watch_candidate_max_age_s=watch_candidate_max_age_s,
         )
     finally:
         ceiling = started["ceiling"]
@@ -1461,6 +1688,7 @@ def serve_once(
     health_path: Path | None = None,
     stale_after_s: float = STALE_AFTER_S,
     max_run_s: float | None = None,
+    watch_candidate_max_age_s: float = WATCH_CANDIDATE_MAX_AGE_S,
 ) -> int:
     """Build the live-data paper root, subscribe on the sockets and pump live frames.
 
@@ -1503,6 +1731,7 @@ def serve_once(
             health_path=health_path,
             stale_after_s=stale_after_s,
             max_run_s=max_run_s,
+            watch_candidate_max_age_s=watch_candidate_max_age_s,
         )
     )
     return 0

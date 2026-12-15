@@ -74,10 +74,10 @@ class MomentumBreakoutStrategy:
     def decide(self, context: StrategyContext) -> Intent | None:
         if isinstance(context, StrategyContext) and context.tape:
             last = context.tape[-1]
-            return self._maybe_fire(last)
+            return self._maybe_fire(last, context.slice_remaining_lamports)
         return None
 
-    def _maybe_fire(self, tick: Tick) -> Intent | None:
+    def _maybe_fire(self, tick: Tick, remaining: int | None = None) -> Intent | None:
         if tick.mint in self._fired:
             return None
         low = self._lows.get(tick.mint)
@@ -85,6 +85,12 @@ class MomentumBreakoutStrategy:
             return None
         move_bps = (tick.price_lamports - low) * 10_000 // low
         if move_bps < self._threshold_bps:
+            return None
+        # No slice left for this size: stand down without consuming the
+        # mint. The runtime also refuses to spend, but marking the mint
+        # fired here would drop the breakout for good while a position
+        # is open or the budget is used up.
+        if remaining is not None and self._size_lamports > remaining:
             return None
         self._fired.add(tick.mint)
         return Intent(

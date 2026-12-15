@@ -51,7 +51,9 @@ from pumpgrok.events.sources import SourceSupervisor
 from pumpgrok.execution.curve_math import spot_price_scaled
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot
 from pumpgrok.ledger.autonomy import read_autonomy
+from pumpgrok.ledger.fold_cache import IncrementalFold
 from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
+from pumpgrok.ledger.reducer import initial_state
 from pumpgrok.ledger.store import LedgerInconsistent, LedgerStore
 from pumpgrok.replay.clock import Clock, format_ts_utc, parse_ts_utc
 from pumpgrok.replay.live_recorder import (
@@ -124,6 +126,8 @@ class _ServeWatch:
     started_mono: float = 0.0
     data_age_s: float = 0.0
     open_positions: int = 0
+    # Live paper-book count. None keeps the startup snapshot (recovery).
+    count_open_positions: Callable[[], int] | None = None
     ledger_seq: int = 0
     last_health_mono: float = 0.0
     last_health_write: float = 0.0
@@ -144,6 +148,47 @@ def _kill_engaged(path: Path | None) -> bool:
     return path.is_file()
 
 
+def _paper_position_counter(store: LedgerStore, clock: Clock) -> Callable[[], int]:
+    """Count open paper positions from the ledger, folding only new rows.
+
+    The same definition recovery uses at startup: a position is open while
+    its folded ``token_units`` are still positive. The cache is per serve,
+    so a health read does not re-fold the whole book.
+    """
+    fold = IncrementalFold()
+
+    def count() -> int:
+        meta_equity = store.get_meta("initial_equity_lamports")
+        initial = int(meta_equity) if meta_equity is not None else 0
+        day = format_ts_utc(clock.now())[:10]
+        state = fold.fold(
+            store,
+            genesis_key=("paper", initial, day),
+            genesis=lambda: initial_state(
+                source="paper", initial_equity_lamports=initial, day_utc=day
+            ),
+        )
+        return sum(1 for pos in state.positions.values() if int(pos.token_units) > 0)
+
+    return count
+
+
+def _live_open_positions(watch: _ServeWatch) -> int:
+    """Open paper positions now, or the last good count if the fold cannot be read."""
+    counter = watch.count_open_positions
+    if counter is None:
+        return watch.open_positions
+    try:
+        count = counter()
+    except Exception as exc:
+        log.warning("open position count unreadable: %s", type(exc).__name__)
+        return watch.open_positions
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return watch.open_positions
+    watch.open_positions = count
+    return count
+
+
 def _health_body(watch: _ServeWatch, *, autonomy: str, stopped: bool) -> dict[str, Any]:
     """One /healthz body for the continuous paper desk. ``ledger_source`` is paper."""
     elapsed = max(0.0, watch.last_health_mono - watch.started_mono)
@@ -155,7 +200,7 @@ def _health_body(watch: _ServeWatch, *, autonomy: str, stopped: bool) -> dict[st
         kill_switch=watch.kill,
         seats={"desk": {"stale": watch.stale, "cycle": "live-paper"}},
         uptime_s=elapsed,
-        open_positions=watch.open_positions,
+        open_positions=_live_open_positions(watch),
         halted=watch.kill,
         data_age_s=watch.data_age_s,
         ledger_seq=watch.ledger_seq,
@@ -1326,6 +1371,9 @@ async def _serve(
         killswitch_path=killswitch_path,
     )
     root_box["root"] = root
+    # Health reads the paper book on every /healthz and health.json write.
+    # Recovery's startup snapshot is only the fallback if that read fails.
+    serve_watch.count_open_positions = _paper_position_counter(root.store, clock)
     started: dict[str, Any] = {"server": None, "ceiling": None}
     try:
         # The trading desk over the root's store and adapter. Its runtime and

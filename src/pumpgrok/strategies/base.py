@@ -147,11 +147,18 @@ class TapePoint:
 
 @dataclass(frozen=True)
 class StrategyContext:
-    """Read-only context handed to hooks: tape snapshot plus parameters."""
+    """Read-only context handed to hooks: tape snapshot plus parameters.
+
+    ``slice_remaining_lamports`` is the lamports still in this strategy's
+    slice when the runtime knows it. ``None`` means the caller did not
+    supply a slice. A strategy that would buy more than the remainder
+    should return ``None`` and leave its one-shot state unconsumed.
+    """
 
     tape: tuple[Any, ...] = field(default_factory=tuple)
     params: dict[str, Any] = field(default_factory=dict)
     now: float = 0.0
+    slice_remaining_lamports: int | None = None
 
 
 @runtime_checkable
